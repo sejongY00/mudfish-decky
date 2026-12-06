@@ -1,4 +1,4 @@
-"""Where to get this plugin's newest build: the latest Gitea release's zip (for Decky's Install from URL)."""
+"""Where to get this plugin's newest build: the latest GitHub release's zip (for Decky's Install from URL)."""
 import json
 import logging
 import urllib.request
@@ -6,13 +6,20 @@ from typing import Optional
 
 from .client import ssl_context
 
-LATEST_RELEASE_API = "https://git.sejong.dev/api/v1/repos/ysj7705/mudfish-decky/releases/latest"
+LATEST_RELEASE_API = "https://api.github.com/repos/sejongY00/mudfish-decky/releases/latest"
 
 log = logging.getLogger("mudfish_decky")
 
 
 def _fetch(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=10, context=ssl_context()) as resp:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "mudfish-decky",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10, context=ssl_context()) as resp:
         return resp.read().decode()
 
 

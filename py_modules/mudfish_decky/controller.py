@@ -533,6 +533,9 @@ class Controller:
         out["restore_pending"] = bool(self.store.load().get("fullvpn_restore")) and not out["tunnel"]
         if st:
             self._refresh_rtts()
+        nodes = self._jp_nodes(st)
+        if self._error == MSG_RTT and pick_auto(nodes) is not None:
+            self._error = None
         if on:
             since = data.get("connected_since")
             if since is None:
@@ -555,7 +558,6 @@ class Controller:
         elif self._notice and out["message"] is None:
             out["message"] = self._notice
 
-        nodes = self._jp_nodes(st)
         active = self.store.load().get("active_sid")
         if on and active:
             node = self._find(int(active), nodes)

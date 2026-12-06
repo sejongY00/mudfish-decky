@@ -734,6 +734,19 @@ class ControllerTest(unittest.TestCase):
     def test_nodes_lists_japan_by_ping(self):
         self.assertEqual([n["sid"] for n in self.make().nodes()], [11, 9, 46])
 
+    def test_state_clears_rtt_error_once_rtts_arrive(self):
+        self.client.rtt_map = {}
+        c = self.make()
+        err = c.connect()
+        self.assertEqual(err["phase"], "error")
+        self.assertEqual(err["message"], MSG_RTT)
+
+        self.client.rtt_map = {9: 38.5, 11: 31.0}
+        st = c.state()
+        self.assertEqual(st["phase"], "off")
+        self.assertIsNone(st["message"])
+        self.assertEqual(st["node"]["sid"], 11)
+
 
 if __name__ == "__main__":
     unittest.main()
