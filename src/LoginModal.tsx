@@ -31,19 +31,31 @@ function remaining(expiresAt: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
-export function LoginModal({ closeModal }: { closeModal?: () => void }) {
+export function LoginModal({
+  closeModal,
+  mode = "login",
+}: {
+  closeModal?: () => void;
+  mode?: "login" | "webui";
+}) {
   const [state, setState] = useState<VpnState | null>(null);
+  const [opened, setOpened] = useState(false);
   const [, tick] = useState(0);
 
   useEffect(() => {
     let alive = true;
-    startLogin().then((s) => alive && setState(s));
+    startLogin().then((s) => {
+      if (!alive) return;
+      setState(s);
+      if (s.login) setOpened(true);
+    });
     const id = setInterval(async () => {
       try {
         const s = await getState();
         if (!alive) return;
         setState(s);
-        if (!s.need_login) closeModal?.(); // logged in: backend already closed the relay
+        if (s.login) setOpened(true);
+        if (mode === "login" && !s.need_login) closeModal?.(); // logged in: backend already closed the relay
       } catch (e) {
         console.error("mudfish: getState failed", e);
       }
@@ -53,7 +65,7 @@ export function LoginModal({ closeModal }: { closeModal?: () => void }) {
       alive = false;
       clearInterval(id);
     };
-  }, []);
+  }, [mode]);
 
   const cancel = () => {
     stopLogin();
@@ -61,6 +73,7 @@ export function LoginModal({ closeModal }: { closeModal?: () => void }) {
   };
 
   const login = state?.login;
+  const webui = mode === "webui";
   return (
     <ModalRoot onCancel={cancel} closeModal={cancel}>
       <div style={{ display: "flex", gap: "24px", alignItems: "center" }}>
@@ -68,17 +81,31 @@ export function LoginModal({ closeModal }: { closeModal?: () => void }) {
           {login ? <QrSvg text={login.url} size={240} /> : <div style={{ width: 240, height: 240 }} />}
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-          <div style={{ fontSize: "20px", fontWeight: "bold" }}>휴대폰으로 미꾸라지 로그인</div>
+          <div style={{ fontSize: "20px", fontWeight: "bold" }}>
+            {webui ? "미꾸라지 Web UI" : "휴대폰으로 미꾸라지 로그인"}
+          </div>
           {login ? (
             <>
               <div>1. 스팀덱과 같은 와이파이에 연결된 휴대폰으로 QR을 찍으세요.</div>
-              <div>2. 열린 미꾸라지 화면에서 <b>'로그인 기억하기'를 체크</b>하고 로그인하세요.</div>
-              <div>3. 로그인이 확인되면 이 창은 자동으로 닫혀요.</div>
+              {webui ? (
+                <>
+                  <div>2. 휴대폰에서 아이템 추가·설정이나 크레딧 충전 등 미꾸라지 웹 화면을 열 수 있어요.</div>
+                  <div>3. 이 창을 닫으면 임시 접속 주소도 함께 닫혀요.</div>
+                </>
+              ) : (
+                <>
+                  <div>2. 열린 미꾸라지 화면에서 <b>'로그인 기억하기'를 체크</b>하고 로그인하세요.</div>
+                  <div>3. 로그인이 확인되면 이 창은 자동으로 닫혀요.</div>
+                </>
+              )}
               <div style={{ opacity: 0.6, fontSize: "12px", wordBreak: "break-all" }}>{login.url}</div>
               <div style={{ opacity: 0.8 }}>{`남은 시간 ${remaining(login.expires_at)} · 처음 QR을 찍은 휴대폰만 접속할 수 있어요`}</div>
             </>
           ) : (
-            <div>{state?.message ?? "로그인 창을 여는 중…"}</div>
+            <div>
+              {state?.message ??
+                (opened ? "접속 시간이 만료되었어요. 창을 닫고 다시 열어 주세요." : "Web UI 창을 여는 중…")}
+            </div>
           )}
           <DialogButton onClick={cancel}>닫기</DialogButton>
         </div>

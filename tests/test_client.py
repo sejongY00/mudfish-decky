@@ -154,6 +154,67 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/x-www-form-urlencoded")
         self.assertEqual(body, b"sid=504&exceptions=")
 
+    def test_account_info_reads_credit_and_items(self):
+        t = FakeTransport({
+            ("POST", "https://api.mudfish.net/graphql"): [{
+                "data": {
+                    "conf": {"defaultPriceKrw": 135},
+                    "user": {
+                        "dataPlan": "PPT",
+                        "dataPlanVoucherExist": False,
+                        "dataPlanVoucherExpireDiff": -1,
+                        "payCredits": 2700,
+                        "payCurrency": "KRW",
+                        "payExchangeRatefrom": 1,
+                        "items": [
+                            {"iid": 42, "rid": 7, "name": "Game A", "active": 1,
+                             "destinationName": "JP Tokyo", "route": "JP Asia", "routeAutoselect": False},
+                            {"iid": 99, "rid": 3, "name": "Game B", "active": False,
+                             "destinationName": "KR Seoul", "route": "", "routeAutoselect": True},
+                        ],
+                    },
+                }
+            }]
+        })
+        info = MudfishClient(BASE, t).account_info("JWT", "api.mudfish.net")
+        self.assertEqual(info["credit"], {
+            "amount": 2700.0,
+            "currency": "KRW",
+            "data_plan": "PPT",
+            "gb_left": 20.0,
+            "voucher_exist": False,
+            "voucher_expire_diff": -1,
+        })
+        self.assertEqual(info["items"], [
+            {"iid": 42, "rid": 7, "name": "Game A", "active": True, "destination": "JP Tokyo", "route": "JP Asia"},
+            {"iid": 99, "rid": 3, "name": "Game B", "active": False, "destination": "KR Seoul", "route": "자동 선택"},
+        ])
+
+    def test_account_info_without_user_is_auth_error(self):
+        t = FakeTransport({("POST", "https://api.mudfish.net/graphql"): [{"errors": ["expired"]}]})
+        with self.assertRaises(AuthError):
+            MudfishClient(BASE, t).account_info("JWT", "api.mudfish.net")
+
+    def test_set_item_active_posts_conf_onoff(self):
+        t = FakeTransport({("POST", "https://api.mudfish.net/item/conf_onoff"): [{"status": 200}]})
+        MudfishClient(BASE, t).set_item_active("JWT", "api.mudfish.net", 42, 7, True)
+        (_, _, body, headers), = t.calls
+        self.assertEqual(headers["Authorization"], "JWT")
+        self.assertEqual(json.loads(body), {"iid": "42", "rid": "7", "onoff": True})
+
+    def test_set_item_active_raises_on_error_status(self):
+        t = FakeTransport({("POST", "https://api.mudfish.net/item/conf_onoff"): [{"status": 400, "msg": "bad"}]})
+        with self.assertRaises(MudfishError):
+            MudfishClient(BASE, t).set_item_active("JWT", "api.mudfish.net", 42, 7, False)
+
+    def test_rt_refresh_accepts_200_and_empty_body_and_rejects_error(self):
+        t = FakeTransport({("GET", BASE + "/do/rt/refresh"): [{"status": 200}, b"", {"status": 500, "msg": "err"}]})
+        client = MudfishClient(BASE, t)
+        client.rt_refresh()
+        client.rt_refresh()
+        with self.assertRaises(MudfishError):
+            client.rt_refresh()
+
 
 if __name__ == "__main__":
     unittest.main()

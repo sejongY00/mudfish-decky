@@ -12,19 +12,23 @@ import { toaster } from "@decky/api";
 import { LoginModal } from "./LoginModal";
 import { useEffect, useRef, useState } from "react";
 import {
+  compareVersions,
   connect,
   disconnect,
   getState,
   installMudfish,
   isNewer,
   listNodes,
-  uninstallMudfish,
-  updateMudfish,
   NodeInfo,
   Phase,
   PluginRelease,
   pluginRelease,
+  setItem,
+  setMode,
   setNode,
+  uninstallMudfish,
+  updateMudfish,
+  VpnMode,
   VpnState,
 } from "./backend";
 
@@ -35,6 +39,11 @@ const PHASE_TEXT: Record<Phase, string> = {
   error: "오류",
   missing: "미꾸라지 미설치",
 };
+
+const MODE_OPTIONS = [
+  { data: "full", label: "Full Mode" },
+  { data: "item", label: "Item Mode" },
+];
 
 const STATE_POLL_MS = 2000;
 const NODES_POLL_MS = 10000;
@@ -77,11 +86,88 @@ function nodeLine(state: VpnState): string {
   return state.node_mode === "auto" ? `자동 · ${body}` : body;
 }
 
+function formatAmount(amount: number, currency: string): string {
+  const formatted = amount.toLocaleString("ko-KR", {
+    minimumFractionDigits: currency === "KRW" ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return currency === "KRW" ? `${formatted}원` : `${formatted} ${currency}`;
+}
+
+function formatVoucherRemaining(seconds: number | null): string {
+  if (seconds === null || seconds <= 0) return "활성";
+  const days = Math.floor(seconds / 86400);
+  if (days >= 1) return `${days}일 남음`;
+  const hours = Math.max(1, Math.floor(seconds / 3600));
+  return `${hours}시간 남음`;
+}
+
+function CreditValue({ state }: { state: VpnState }) {
+  const credit = state.credit;
+  if (!credit) {
+    return <span style={{ opacity: 0.7 }}>{state.need_login ? "로그인 필요" : "불러오는 중…"}</span>;
+  }
+  if (credit.data_plan === "SUB") {
+    if (!credit.voucher_exist) {
+      return <span style={{ color: "#ff6b6b" }}>정액제 · 이용권 없음</span>;
+    }
+    const extra = credit.amount !== null && credit.amount > 0 ? ` · ${formatAmount(credit.amount, credit.currency)}` : "";
+    return <span>{`정액제 · ${formatVoucherRemaining(credit.voucher_expire_diff)}${extra}`}</span>;
+  }
+  if (credit.amount === null) return <span style={{ opacity: 0.7 }}>확인 불가</span>;
+  if (credit.amount <= 0) {
+    return (
+      <span style={{ color: "#ff6b6b" }}>
+        {`${formatAmount(credit.amount, credit.currency)} (충전 필요)`}
+      </span>
+    );
+  }
+  const gb = credit.gb_left !== null ? ` (${credit.gb_left.toFixed(2)} GiB)` : "";
+  return <span>{`${formatAmount(credit.amount, credit.currency)}${gb}`}</span>;
+}
+
+function VersionField({
+  label,
+  current,
+  latest,
+  prefix = "",
+  loading = false,
+}: {
+  label: string;
+  current: string | null | undefined;
+  latest: string | null | undefined;
+  prefix?: string;
+  loading?: boolean;
+}) {
+  const fmt = (v: string | null | undefined) => (v ? `${prefix}${v}` : null);
+  const cmp = compareVersions(current, latest);
+  const badge = loading
+    ? { text: "확인 중…", color: undefined }
+    : cmp === "update"
+      ? { text: "업데이트 가능", color: "#ffd166" }
+      : cmp === "same"
+        ? { text: "최신", color: "#86efac" }
+        : cmp === "ahead"
+          ? { text: "릴리스보다 최신", color: "#66c0f4" }
+          : { text: "비교 불가", color: undefined };
+  const currentText = fmt(current) ?? "?";
+  const latestText = loading ? "확인 중…" : (fmt(latest) ?? "확인 불가");
+  return (
+    <Field label={label} description={`현재 ${currentText} · 릴리스 ${latestText}`} focusable={false}>
+      <span style={{ color: badge.color }}>{badge.text}</span>
+    </Field>
+  );
+}
+
 function StatusValue({ state }: { state: VpnState }) {
   if (state.phase !== "on") return <span>{PHASE_TEXT[state.phase]}</span>;
+  const since = state.connected_since ? ` · ${elapsed(state.connected_since, Date.now())}` : "";
+  if (state.vpn_mode === "item") {
+    const activeCount = state.items.filter((it) => it.active).length;
+    return <span>{`${PHASE_TEXT.on} · Item Mode${activeCount > 0 ? ` (${activeCount}개)` : ""}${since}`}</span>;
+  }
   const jp = state.country === "JP";
   const flag = jp ? "🇯🇵 JP" : state.country ?? "?";
-  const since = state.connected_since ? ` · ${elapsed(state.connected_since, Date.now())}` : "";
   return (
     <span style={{ color: jp ? undefined : "#ff6b6b" }}>
       {`${PHASE_TEXT.on} · ${flag}${state.ip ? ` · ${state.ip}` : ""}${since}`}
@@ -95,6 +181,7 @@ export function Panel() {
   const [advanced, setAdvanced] = useState(false);
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [release, setRelease] = useState<PluginRelease | null>(null);
+  const [releaseLoaded, setReleaseLoaded] = useState(false);
   const polling = useRef(false);
   const acting = useRef(false);
 
@@ -112,15 +199,28 @@ export function Panel() {
     }
   };
 
+  const loadRelease = () => {
+    pluginRelease()
+      .then((res) => {
+        setRelease(res);
+        setReleaseLoaded(true);
+      })
+      .catch(() => {
+        setRelease(null);
+        setReleaseLoaded(true);
+      });
+  };
+
   useEffect(() => {
     refresh();
+    loadRelease();
     const id = setInterval(refresh, STATE_POLL_MS);
     return () => clearInterval(id);
   }, []);
 
   useEffect(() => {
-    // Fetch ahead of time so the copy happens synchronously inside the button press.
-    if (advanced) pluginRelease().then(setRelease).catch(() => setRelease(null));
+    // Re-check release when opening advanced so the copy happens synchronously inside the button press.
+    if (advanced) loadRelease();
   }, [advanced]);
 
   useEffect(() => {
@@ -171,6 +271,7 @@ export function Panel() {
   const version = state.mudfish?.version ?? null;
   const latest = state.mudfish?.latest ?? null;
   const missing = state.phase === "missing";
+  const hasUpdate = isNewer(latest, version) || isNewer(release?.latest?.version, release?.current);
 
   const confirmUninstall = () =>
     showModal(
@@ -184,14 +285,14 @@ export function Panel() {
     );
 
   const copyLatestUrl = () => {
-    const latest = release?.latest;
-    if (!latest) return;
-    const copied = copyText(latest.url);
+    const latestRel = release?.latest;
+    if (!latestRel) return;
+    const copied = copyText(latestRel.url);
     toaster.toast({
       title: "Mudfish VPN",
       body: copied
-        ? `v${latest.version} 주소를 복사했어요. 데키 설정 → Install Plugin from URL에 붙여 넣으세요`
-        : `복사하지 못했어요: ${latest.url}`,
+        ? `v${latestRel.version} 주소를 복사했어요. 데키 설정 → Install Plugin from URL에 붙여 넣으세요`
+        : `복사하지 못했어요: ${latestRel.url}`,
     });
   };
 
@@ -213,6 +314,15 @@ export function Panel() {
             {busy ? "설치 중… (1~2분)" : `미꾸라지 설치${latest ? ` (${latest})` : ""}`}
           </ButtonItem>
         </PanelSectionRow>
+        <PanelSectionRow>
+          <VersionField
+            label="플러그인"
+            current={release?.current}
+            latest={release?.latest?.version}
+            prefix="v"
+            loading={!releaseLoaded}
+          />
+        </PanelSectionRow>
       </PanelSection>
     );
   }
@@ -220,23 +330,56 @@ export function Panel() {
   return (
     <PanelSection>
       <PanelSectionRow>
-        <Field label="상태" focusable={false}>
-          <StatusValue state={state} />
-        </Field>
-      </PanelSectionRow>
-      <PanelSectionRow>
         <ToggleField
-          label="미꾸라지 Full VPN"
+          label="미꾸라지 VPN"
           checked={active}
           disabled={busy || state.phase === "missing"}
           onChange={(on) => run(on ? connect : disconnect, on ? "connecting" : undefined)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
-        <Field label="노드" focusable={false}>
-          {nodeLine(state)}
+        <Field label="상태" focusable={false}>
+          <StatusValue state={state} />
         </Field>
       </PanelSectionRow>
+      <PanelSectionRow>
+        <DropdownItem
+          label="연결 모드"
+          rgOptions={MODE_OPTIONS}
+          selectedOption={state.vpn_mode}
+          disabled={busy || state.phase === "connecting"}
+          onChange={(opt) => run(() => setMode(opt.data as VpnMode))}
+        />
+      </PanelSectionRow>
+      {state.vpn_mode === "full" ? (
+        <PanelSectionRow>
+          <Field label="노드" focusable={false}>
+            {nodeLine(state)}
+          </Field>
+        </PanelSectionRow>
+      ) : state.items.length === 0 ? (
+        <PanelSectionRow>
+          <Field
+            label="아이템"
+            focusable={false}
+            description="장착한 아이템이 없어요. 미꾸라지 웹에서 아이템을 추가해 주세요"
+          >
+            없음
+          </Field>
+        </PanelSectionRow>
+      ) : (
+        state.items.map((item) => (
+          <PanelSectionRow key={item.iid}>
+            <ToggleField
+              label={item.name}
+              description={[item.destination, item.route].filter(Boolean).join(" · ") || undefined}
+              checked={item.active}
+              disabled={busy || state.phase === "connecting"}
+              onChange={(on) => run(() => setItem(item.iid, item.rid, on))}
+            />
+          </PanelSectionRow>
+        ))
+      )}
       {state.message && (
         <PanelSectionRow>
           <Field focusable={false} description={state.message} />
@@ -256,14 +399,14 @@ export function Panel() {
       )}
       <PanelSectionRow>
         <ButtonItem layout="below" onClick={() => setAdvanced(!advanced)}>
-          {advanced ? "고급 ▾" : "고급 ▸"}
+          {`${advanced ? "고급 ▾" : "고급 ▸"}${!advanced && hasUpdate ? " · 업데이트" : ""}`}
         </ButtonItem>
       </PanelSectionRow>
       {advanced && (
         <>
           <PanelSectionRow>
             <DropdownItem
-              label="일본 노드"
+              label="일본 노드 (Full Mode)"
               rgOptions={options}
               selectedOption={selected}
               disabled={busy || state.phase === "connecting"}
@@ -271,10 +414,7 @@ export function Panel() {
             />
           </PanelSectionRow>
           <PanelSectionRow>
-            <Field label="미꾸라지" focusable={false}>
-              {version ?? "?"}
-              {latest && !isNewer(latest, version) ? " (최신)" : ""}
-            </Field>
+            <VersionField label="미꾸라지" current={version} latest={latest} />
           </PanelSectionRow>
           {isNewer(latest, version) && (
             <PanelSectionRow>
@@ -284,19 +424,23 @@ export function Panel() {
             </PanelSectionRow>
           )}
           <PanelSectionRow>
+            <ButtonItem layout="below" disabled={busy} onClick={() => showModal(<LoginModal mode="webui" />)}>
+              WEB UI QR 보기
+            </ButtonItem>
+          </PanelSectionRow>
+          <PanelSectionRow>
             <ButtonItem layout="below" disabled={busy} onClick={confirmUninstall}>
               미꾸라지 제거
             </ButtonItem>
           </PanelSectionRow>
           <PanelSectionRow>
-            <Field label="플러그인" focusable={false}>
-              {release ? `v${release.current}` : "…"}
-              {release?.latest
-                ? isNewer(release.latest.version, release.current)
-                  ? ` · 최신 v${release.latest.version}`
-                  : " (최신)"
-                : ""}
-            </Field>
+            <VersionField
+              label="플러그인"
+              current={release?.current}
+              latest={release?.latest?.version}
+              prefix="v"
+              loading={!releaseLoaded}
+            />
           </PanelSectionRow>
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={!release?.latest} onClick={copyLatestUrl}>
@@ -305,6 +449,11 @@ export function Panel() {
           </PanelSectionRow>
         </>
       )}
+      <PanelSectionRow>
+        <Field label="남은 크레딧" focusable={false}>
+          <CreditValue state={state} />
+        </Field>
+      </PanelSectionRow>
     </PanelSection>
   );
 }

@@ -1,7 +1,7 @@
 {
   "name": "mudfish-decky",
-  "version": "0.1.4",
-  "description": "Toggle Mudfish Cloud VPN Full VPN mode from Steam Deck Gaming Mode",
+  "version": "0.1.5",
+  "description": "Toggle Mudfish Cloud VPN Full Mode / Item Mode from Steam Deck Gaming Mode",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

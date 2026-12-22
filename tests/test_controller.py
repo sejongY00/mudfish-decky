@@ -3,9 +3,10 @@ import tempfile
 import unittest
 
 from mudfish_decky.client import AuthError, MudfishError, SigninError
-from mudfish_decky.controller import (MSG_INSTALLED, MSG_LOGGED_IN, MSG_MISSING, MSG_NO_LAN, MSG_NO_RESPONSE,
-                                      MSG_RELOGIN, MSG_REMOVED, MSG_RTT, MSG_SLEEP, MSG_STILL_UP, MSG_TIMEOUT,
-                                      MSG_UP_TO_DATE, MSG_UPDATE_NEED_OFF, MSG_UPDATED, Controller)
+from mudfish_decky.controller import (MSG_BAD_MODE, MSG_INSTALLED, MSG_LOGGED_IN, MSG_MISSING, MSG_NO_ACTIVE_ITEMS,
+                                      MSG_NO_LAN, MSG_NO_RESPONSE, MSG_RELOGIN, MSG_REMOVED, MSG_RTT, MSG_SLEEP,
+                                      MSG_STILL_UP, MSG_TIMEOUT, MSG_UP_TO_DATE, MSG_UPDATE_NEED_OFF, MSG_UPDATED,
+                                      Controller)
 from mudfish_decky.installer import InstallError
 from mudfish_decky.store import Store
 from tests.test_nodes import STATIC
@@ -127,6 +128,13 @@ class FakeClient:
         self.start_calls = 0
         self.stop_calls = 0
         self.refresh_calls = []
+        self.rt_refresh_calls = 0
+        self.account_calls = 0
+        self.item_calls = []
+        self.credit = {"amount": 2700.0, "currency": "KRW", "data_plan": "PPT", "gb_left": 20.0,
+                       "voucher_exist": False, "voucher_expire_diff": None}
+        self.items = [{"iid": 10, "rid": 1, "name": "GeForce NOW", "active": True,
+                       "destination": "JP Asia", "route": "Tokyo"}]
         self.need_restart = True
         self.ready_on_start = True
 
@@ -167,6 +175,20 @@ class FakeClient:
 
     def fullvpn_refresh(self, sid, exceptions):
         self.refresh_calls.append((sid, exceptions))
+
+    def account_info(self, jwt, api):
+        self.account_calls += 1
+        return {"credit": dict(self.credit), "items": [dict(it) for it in self.items]}
+
+    def set_item_active(self, jwt, api, iid, rid, active):
+        self.item_calls.append((iid, rid, active))
+        for it in self.items:
+            if it["iid"] == iid:
+                it["active"] = active
+        return {"status": 200}
+
+    def rt_refresh(self):
+        self.rt_refresh_calls += 1
 
 
 class ControllerTest(unittest.TestCase):
@@ -746,6 +768,132 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(st["phase"], "off")
         self.assertIsNone(st["message"])
         self.assertEqual(st["node"]["sid"], 11)
+
+    # ---- Full VPN / Item mode & credit -------------------------------------------------------
+
+    def test_state_exposes_credit_items_and_default_full_mode(self):
+        st = self.make().state()
+        self.assertEqual(st["vpn_mode"], "full")
+        self.assertEqual(st["credit"]["amount"], 2700.0)
+        self.assertEqual(st["credit"]["gb_left"], 20.0)
+        self.assertEqual(len(st["items"]), 1)
+        self.assertEqual(st["items"][0]["name"], "GeForce NOW")
+
+    def test_state_caches_account_info_within_ttl(self):
+        c = self.make()
+        c.state()
+        c.state()
+        self.assertEqual(self.client.account_calls, 1)
+        self.now += 61
+        c.state()
+        self.assertEqual(self.client.account_calls, 2)
+
+    def test_set_mode_while_off_only_saves_choice(self):
+        c = self.make()
+        st = c.set_mode("item")
+        self.assertEqual(st["vpn_mode"], "item")
+        self.assertEqual(self.client.saved, [])
+        self.assertEqual(self.client.start_calls, 0)
+        self.assertEqual(Store(self.path).load()["vpn_mode"], "item")
+
+    def test_set_mode_rejects_unknown_mode(self):
+        st = self.make().set_mode("bogus")
+        self.assertEqual(st["phase"], "error")
+        self.assertEqual(st["message"], MSG_BAD_MODE)
+
+    def test_connect_item_mode_disables_fullvpn_and_restores_original_on_disconnect(self):
+        self.client.conf.update(mudfishFullvpnSid=165, mudfishFullvpnVid=0)
+        c = self.make()
+        c.set_mode("item")
+        st = c.connect()
+        self.assertEqual(st["phase"], "on")
+        self.assertEqual(st["vpn_mode"], "item")
+        self.assertIsNone(st["ip"])
+        self.assertIsNone(st["country"])
+        self.assertEqual(self.client.conf["mudfishFullvpnSid"], 0)
+        self.assertEqual(Store(self.path).load()["fullvpn_restore"], {"sid": 165, "vid": 0})
+        c.disconnect()
+        self.assertEqual(self.client.conf["mudfishFullvpnSid"], 165)
+
+    def test_connect_item_mode_does_not_write_prog_conf_when_already_zero(self):
+        c = self.make()
+        c.set_mode("item")
+        st = c.connect()
+        self.assertEqual(st["phase"], "on")
+        self.assertEqual(self.client.saved, [])
+
+    def test_connect_item_mode_without_active_items_refuses_to_start(self):
+        self.client.items[0]["active"] = False
+        c = self.make()
+        c.set_mode("item")
+        st = c.connect()
+        self.assertEqual(st["phase"], "error")
+        self.assertEqual(st["message"], MSG_NO_ACTIVE_ITEMS)
+        self.assertEqual(self.client.start_calls, 0)
+
+    def test_set_mode_full_to_item_while_on_restarts_core_and_restores_on_disconnect(self):
+        self.client.conf.update(mudfishFullvpnSid=0, mudfishFullvpnVid=5)
+        c = self.make()
+        c.connect()  # full: (0,5) -> (11,0)
+        st = c.set_mode("item")  # (11,0) -> (0,0) and restart core
+        self.assertEqual(st["phase"], "on")
+        self.assertEqual(st["vpn_mode"], "item")
+        self.assertEqual(self.client.conf["mudfishFullvpnSid"], 0)
+        self.assertEqual((self.client.stop_calls, self.client.start_calls), (1, 2))
+        c.disconnect()
+        self.assertEqual((self.client.conf["mudfishFullvpnSid"], self.client.conf["mudfishFullvpnVid"]), (0, 5))
+
+    def test_set_mode_item_to_full_while_on_applies_node_and_restarts(self):
+        c = self.make()
+        c.set_mode("item")
+        c.connect()
+        st = c.set_mode("full")
+        self.assertEqual(st["phase"], "on")
+        self.assertEqual(st["vpn_mode"], "full")
+        self.assertEqual(self.client.conf["mudfishFullvpnSid"], 11)
+        self.assertEqual((self.client.stop_calls, self.client.start_calls), (1, 2))
+
+    def test_set_mode_to_item_while_on_without_active_items_keeps_full_on_with_message(self):
+        self.client.items[0]["active"] = False
+        c = self.make()
+        c.connect()
+        st = c.set_mode("item")
+        self.assertEqual(st["phase"], "on")
+        self.assertEqual(st["vpn_mode"], "full")
+        self.assertEqual(st["message"], MSG_NO_ACTIVE_ITEMS)
+        self.assertEqual(self.client.stop_calls, 0)
+
+    def test_set_node_while_on_in_item_mode_does_not_switch_to_full(self):
+        c = self.make()
+        c.set_mode("item")
+        c.connect()
+        c.set_node("9")
+        self.assertEqual(self.client.conf["mudfishFullvpnSid"], 0)
+        self.assertEqual(self.client.refresh_calls, [])
+        self.assertEqual(self.client.start_calls, 1)
+
+    def test_set_item_toggles_and_refreshes_routes_when_on_in_item_mode(self):
+        c = self.make()
+        c.set_mode("item")
+        c.connect()
+        st = c.set_item(10, 1, False)
+        self.assertEqual(self.client.item_calls, [(10, 1, False)])
+        self.assertEqual(self.client.rt_refresh_calls, 1)
+        self.assertFalse(st["items"][0]["active"])
+
+    def test_set_item_while_off_does_not_call_rt_refresh(self):
+        c = self.make()
+        st = c.set_item(10, 1, False)
+        self.assertEqual(self.client.item_calls, [(10, 1, False)])
+        self.assertEqual(self.client.rt_refresh_calls, 0)
+        self.assertFalse(st["items"][0]["active"])
+
+    def test_disconnect_invalidates_credit_cache(self):
+        c = self.make()
+        c.connect()
+        self.client.credit["amount"] = 2565.0
+        st = c.disconnect()
+        self.assertEqual(st["credit"]["amount"], 2565.0)
 
 
 if __name__ == "__main__":

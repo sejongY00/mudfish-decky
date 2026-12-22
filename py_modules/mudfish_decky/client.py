@@ -18,6 +18,52 @@ PROG_CONF_FIELDS = [
     "mudfishReBrokerMaxconns", "mudflowCompatv1", "mudflowRttmethod",
 ]
 
+ACCOUNT_INFO_QUERY = """
+{
+  conf {
+    defaultPriceKrw
+  }
+  user {
+    dataPlan
+    dataPlanVoucherExist
+    dataPlanVoucherExpireDiff
+    payCredits
+    payCurrency
+    payExchangeRatefrom
+    items {
+      active
+      iid
+      rid
+      name
+      destinationName
+      route
+      routeAutoselect
+    }
+  }
+}
+"""
+
+
+def _is_true(value) -> bool:
+    return value in (True, 1, "true", "1")
+
+
+def _gb_left(user: dict, conf: dict) -> Optional[float]:
+    if user.get("dataPlan") != "PPT":
+        return None
+    amount = user.get("payCredits")
+    rate = user.get("payExchangeRatefrom")
+    price = (conf or {}).get("defaultPriceKrw") or 135
+    if amount is None or rate is None:
+        return None
+    try:
+        price_f = float(price)
+        if price_f <= 0:
+            return None
+        return round(float(amount) * float(rate) / price_f, 2)
+    except (TypeError, ValueError):
+        return None
+
 
 class MudfishError(Exception):
     pass
@@ -169,3 +215,55 @@ class MudfishClient:
         body = urllib.parse.urlencode({"sid": sid, "exceptions": exceptions}).encode()
         self._call("POST", self.base_url + "/do/fullvpn/refresh", body,
                    {"Content-Type": "application/x-www-form-urlencoded"})
+
+    def account_info(self, jwt: str, api: str) -> dict:
+        resp = self._cloud(jwt, f"https://{api}/graphql", {"query": ACCOUNT_INFO_QUERY})
+        data = resp.get("data") if isinstance(resp, dict) else None
+        user = (data or {}).get("user") if isinstance(data, dict) else None
+        if not user:
+            raise AuthError("graphql returned no user")
+        conf = (data or {}).get("conf") if isinstance(data, dict) else {}
+        amount = user.get("payCredits")
+        items = []
+        for it in user.get("items") or []:
+            if it.get("iid") is None:
+                continue
+            items.append({
+                "iid": int(it["iid"]),
+                "rid": int(it["rid"]) if it.get("rid") is not None else 0,
+                "name": it.get("name") or f"#{it['iid']}",
+                "active": _is_true(it.get("active")),
+                "destination": it.get("destinationName") or "",
+                "route": "자동 선택" if _is_true(it.get("routeAutoselect")) else (it.get("route") or ""),
+            })
+        return {
+            "credit": {
+                "amount": float(amount) if amount is not None else None,
+                "currency": user.get("payCurrency") or "KRW",
+                "data_plan": user.get("dataPlan") or "PPT",
+                "gb_left": _gb_left(user, conf or {}),
+                "voucher_exist": _is_true(user.get("dataPlanVoucherExist")),
+                "voucher_expire_diff": user.get("dataPlanVoucherExpireDiff"),
+            },
+            "items": items,
+        }
+
+    def set_item_active(self, jwt: str, api: str, iid: int, rid: int, active: bool) -> dict:
+        resp = self._cloud(jwt, f"https://{api}/item/conf_onoff", {
+            "iid": str(iid),
+            "rid": str(rid),
+            "onoff": bool(active),
+        })
+        if resp.get("status") != 200:
+            raise MudfishError(resp.get("msg") or resp.get("error") or f"item status {resp.get('status')}")
+        return resp
+
+    def rt_refresh(self) -> None:
+        data = self._call("GET", self.base_url + "/do/rt/refresh")
+        if data.strip():
+            try:
+                resp = json.loads(data)
+            except ValueError:
+                raise MudfishError("invalid response from /do/rt/refresh")
+            if isinstance(resp, dict) and resp.get("status") not in (None, 200):
+                raise MudfishError(resp.get("msg") or f"rt refresh status {resp.get('status')}")

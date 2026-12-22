@@ -67,6 +67,12 @@ class Plugin:
     async def set_node(self, choice: str) -> dict:
         return await asyncio.to_thread(self._get_controller().set_node, str(choice))
 
+    async def set_mode(self, mode: str) -> dict:
+        return await asyncio.to_thread(self._get_controller().set_mode, str(mode))
+
+    async def set_item(self, iid: int, rid: int, active: bool) -> dict:
+        return await asyncio.to_thread(self._get_controller().set_item, int(iid), int(rid), bool(active))
+
     async def list_nodes(self) -> list:
         return await asyncio.to_thread(self._get_controller().nodes)
 
